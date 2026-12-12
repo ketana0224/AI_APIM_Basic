@@ -2,6 +2,53 @@
 
 Azure API Management と Azure OpenAI Responses API を使った共通 AI API 基盤のパイロットです。構成、検証結果、実行手順は[アーキテクチャ設計書](report/20261209-1519-azure-ai-gateway-architecture.md)を参照してください。実装・検証用ファイルは [scripts](scripts/) にあります。
 
+## 最小構成と概算費用
+
+### 現行のパイロット機能を維持する最小構成
+
+ここでの「最小」は、Entra ID 認証、個人・部署別トークン上限、暗号化した会話履歴、利用量の可視化を維持する構成です。単に推論を中継するだけの最安構成ではありません。[Bicep](infra/main.bicep) と後述の構築スクリプトをすべて実行した状態を対象にします。
+
+| リソース | 最小構成・役割 |
+| --- | --- |
+| Azure API Management | **Developer 1 ユニット**、外部 VNet モード。認証・利用上限・モデルへの転送を担当。入口はパブリック HTTPS。 |
+| Azure OpenAI / Foundry | 別リソースグループの既存アカウントと **Responses API 対応モデル 1 デプロイ**を再利用。推論費は別途発生。 |
+| Microsoft Entra ID / Microsoft Graph | 単一テナントの API アプリ登録 1 件、検証ユーザー、`Memory.Access` スコープ、APIM への `User.Read.All` 権限。 |
+| Azure Functions | **Flex Consumption の従量実行、Always Ready なし**で 1 アプリ。入力の検証、会話履歴の取得・暗号化保存を担当。 |
+| Azure Cosmos DB | **NoSQL Serverless、単一リージョン**。会話履歴などを保存し、コンテナーの TTL は 30 日。 |
+| Azure Key Vault / Storage | ソフトウェア保護の RSA 鍵を置く Key Vault 1 個と、Functions 用 **Standard LRS StorageV2** 1 個。 |
+| ネットワーク | VNet 1 個、サブネット 3 個、APIM 用 NSG。**Private Endpoint 4 個**（Cosmos DB・Key Vault・Blob・Functions）と **Private DNS ゾーン 4 個**。Functions の SCM 用 DNS レコードは同じゾーンを使用。 |
+| 監視 | **Log Analytics 従量課金、保持 30 日**と利用量表示用 Workbook 1 個。 |
+
+現行の推論経路は、クライアントが `store=false` を指定しても Functions の `prepare` を呼びます。会話保存を使わないだけでは Functions・Cosmos DB・Key Vault を構成から外せません。APIM Consumption への置き換えも、現行の VNet 接続をそのまま維持する変更ではありません。
+
+### 月額の目安
+
+**少量の検証利用なら、基盤は月額約 80～90 米ドル（約 12,000～13,500 円）＋ Azure OpenAI の推論費**が目安です。リクエストがなくても、APIM・Private Endpoint・Private DNS の固定費だけで約 79.23 米ドル/月かかります。
+
+前提は **East US 2、月 730 時間、従量課金の公開 USD 単価、税別**です。料金確認日は **2026-12-12**、円換算は予算説明用に **1 米ドル = 150 円**と仮定しています。契約割引や無料クレジットは含めず、Functions のみ適用可能な月間無料枠を利用する想定です。
+
+| 費目 | 概算 USD/月 | 計算・利用量の前提 |
+| --- | ---: | --- |
+| APIM Developer | 48.03 | 0.0658 USD/時 × 730 時間 × 1 ユニット。 |
+| Private Endpoint | 29.20 | 0.01 USD/時 × 730 時間 × 4 個。処理データ量の課金は別。 |
+| Private DNS ゾーン | 2.00 | 最初の 25 ゾーンの単価 0.50 USD/ゾーン月 × 4 個。DNS クエリは別途、0.40 USD/100 万回が目安。 |
+| Functions Flex Consumption | 0.00 | オンデマンドの月 25 万実行・10 万 GB 秒の無料枠内。他アプリとサブスクリプション単位で共有するため、枠が残っていることが条件。 |
+| Cosmos DB Serverless | 0.50 | 月 100 万 RU × 0.25 USD/100 万 RU ＋ 保存 1 GB × 0.25 USD/GB 月。RU は API 呼び出し回数ではなく、読み書き・検索の消費量。 |
+| Log Analytics | 2.76 | 課金対象のログ取り込みを月 1 GB、2.76 USD/GB と仮定。無料枠は差し引かず、保持は設定どおり 30 日。 |
+| Storage・Key Vault・少量の通信など | 1～5 | 少量データ・少量操作の予算枠。DNS クエリ、Private Endpoint の処理データ量などもここに含める。 |
+| **基盤合計（推論費を除く）** | **約 84～88** | 上記の少量利用例。予算の目安として **80～90 USD/月**に丸める。 |
+
+推論費はモデル名・バージョン・デプロイ種別で変わるため、一律の金額にはしていません。**月額総額 = 基盤費 ＋ 入力トークン数 ÷ 100 万 × 入力単価 ＋ 出力トークン数 ÷ 100 万 × 出力単価**で見積もります。キャッシュ入力などは対応する単価で分けて計算し、再送した会話履歴や課金対象の推論トークンも含めます。既存モデルの再利用でも追加の推論は無料になりません。PTU などの予約容量を利用する場合は、その契約費を別に計上してください。
+
+**含めない費用・注意点**
+
+- デプロイに使う SCM 到達用の端末・ランナー、VPN / ExpressRoute / Bastion / VM、モデル側の追加 Private Endpoint、リージョン間転送、サポート契約、税は含めません。必要な場合は別途加算します。
+- 監査 API の本文ログ、大量の会話履歴・検索、Functions の無料枠超過や Always Ready の有効化で従量費が増えます。この金額は上限保証ではありません。
+- **APIM Developer は開発・検証向けで SLA がありません。本番の最小構成・費用とは別です。** 本番候補の Standard v2、入口の非公開化、可用性対策などは[設計書](report/20261209-1519-azure-ai-gateway-architecture.md)に従い再見積もりします。
+- 利用を止めるだけでは固定費はなくなりません。検証終了後は、保存データと Key Vault の保護設定を確認し、不要なパイロット用リソースを削除してください。共用の既存 Foundry は削除対象に含めません。
+
+料金の確認先：[Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices)、[APIM](https://azure.microsoft.com/en-us/pricing/details/api-management/)、[Private Link](https://azure.microsoft.com/en-us/pricing/details/private-link/)、[DNS](https://azure.microsoft.com/en-us/pricing/details/dns/)、[Functions](https://azure.microsoft.com/en-us/pricing/details/functions/)、[Cosmos DB](https://azure.microsoft.com/en-us/pricing/details/cosmos-db/serverless/)、[Azure Monitor](https://azure.microsoft.com/en-us/pricing/details/monitor/)、[Azure OpenAI](https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/)。実際のリージョン・契約・通貨を指定して [Azure 料金計算ツール](https://azure.microsoft.com/en-us/pricing/calculator/)で確定してください。
+
 ## ローカル設定
 
 Azure に接続するスクリプトは、PowerShell 7 と Azure CLI を使用します。[設計書](report/20261209-1519-azure-ai-gateway-architecture.md)で対象リソースと手順を確認し、`az login` で対象テナントにサインインしてください。`.env\env` を参照するスクリプトを実行する場合は、リポジトリのルートにそのファイルを作成し、以下の値を対象環境のものに置き換えてください。
