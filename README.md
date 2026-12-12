@@ -138,3 +138,35 @@ try {
 ```
 
 Azure Portal の **Azure Monitor → Workbooks → Secure Azure OpenAI Usage** で利用量を確認します。ログには取り込みの遅延があります。部署枠は検証用に月100トークンです。枠を使い切ると推論は `403` になるため、[標準 SDK の回帰テスト](scripts/test-secure-responses.py)を実行する場合は十分なトークン枠を設定してください。
+
+## 参考：閉域前提の本番構成（既存の ER などを除く）
+
+以下は、現行のパイロット機能を本番で提供するための**参考構成であり、未実装**です。社内ネットワークから Azure までの ExpressRoute（ER）・VPN、既存ハブネットワーク・Firewall・DNS 基盤などは用意済みとし、その構築・費用は対象外にします。
+
+閉域化の対象は、**利用アプリから APIM への API 通信と、APIM・Functions からモデル・保存先へのデータ通信**です。Entra ID／Microsoft Graph への認証・部署照会、Azure の管理・監視に必要な通信まで、すべて Private Endpoint に置き換える意味ではありません。
+
+| 対象 | 参考本番構成・パイロットからの変更 |
+| --- | --- |
+| APIM | **Standard v2、初期 1 ユニット**。入口に受信 Private Endpoint を設定して公開ネットワークアクセスを無効化し、バックエンドへの接続には**送信 VNet 統合**を使用。負荷試験で必要なユニット数を決定。 |
+| APIM のサブネット | Standard v2 の送信 VNet 統合専用サブネットと NSG を用意し、`Microsoft.Web/serverFarms` に委任。現行 Developer の外部 VNet モードとは設定が異なる。 |
+| Azure OpenAI | 既存の Responses API 対応モデルを再利用し、モデル側の Private Endpoint と Private DNS を設定。公開ネットワークアクセスとローカル認証（キー認証）を無効化し、通常の推論権限は APIM のマネージド ID に限定。 |
+| Functions・保存先 | Functions Flex Consumption、Cosmos DB Serverless、Key Vault、Standard LRS Storage を初期候補として継続。既存の Private Endpoint 4 個を利用し、公開アクセスは無効のまま。**本番という理由だけで上位 SKU に変更しない**。 |
+| Private Endpoint / DNS | APIM・Azure OpenAI を加えて**合計 6 個の Private Endpoint と 6 個の Private DNS ゾーン**が基本。モデル側が既設なら再利用。社内 DNS から APIM を、Azure 内から各バックエンドをプライベート IP で名前解決できるよう既存 DNS と連携。 |
+| 認証・利用制限 | Entra ID 認証と Graph の部署照会を継続。パイロットの検証ユーザー限定許可リストを本番用の許可対象に変更し、個人・部署別トークン上限を業務に合わせて設定。 |
+| 監視・運用 | Log Analytics と Workbook を継続し、エラー率・遅延・利用上限・費用のアラートを設定。会話の保持期間、復旧目標とバックアップ／復旧手順、権限の棚卸しを決定。Functions の SCM に到達できる既存の端末または CI/CD ランナーを使用。 |
+
+### 参考費用と適用範囲
+
+上記の最小パイロットと同じ **East US 2・730 時間/月・税別・2026-12-12 確認の公開 USD 単価**で、少量利用時は次の目安です。既存の共用リソースも含めた構成全体の概算であり、すべてが新規追加費用になるわけではありません。
+
+| 費目 | 概算 USD/月 | 前提 |
+| --- | ---: | --- |
+| APIM Standard v2 | 約 700.00 | 0.9589 USD/時 × 730 時間 × 1 ユニット。API リクエストはプランの包含枠内。 |
+| Private Endpoint | 43.80 | 0.01 USD/時 × 730 時間 × 合計 6 個。 |
+| Private DNS ゾーン | 3.00 | 0.50 USD/ゾーン月 × 合計 6 個。 |
+| その他の基盤従量費 | 数～十数 USD | 前述の少量利用例と同程度の Functions・Cosmos DB・ログ・Storage・Key Vault・DNS クエリ・通信など。 |
+| **基盤の予算目安** | **約 750～770** | **約 112,500～115,500 円/月（1 USD = 150 円）＋ モデル推論費**。ER などの既存基盤費は含まない。 |
+
+この概算は高可用性・災害対策まで保証する構成ではありません。可用性・復旧要件に応じた APIM の追加ユニットや上位 SKU、データの冗長化、Functions のコールドスタート対策としての Always Ready などは別途判断・加算します。監視通信も Private Link に限定する要件がある場合は、Azure Monitor Private Link Scope などの対応範囲・接続方式を別途設計します。
+
+**現行の Bicep と構築スクリプトは Developer の外部 VNet モードを前提としており、SKU 名の変更だけではこの本番構成になりません。** 本番化にはネットワーク設定と前提チェックの変更、データ・API 設定の移行、疎通・権限・負荷・復旧の検証が必要です。接続方式の根拠は [APIM の VNet 構成](https://learn.microsoft.com/azure/api-management/virtual-network-concepts)と [Standard v2 の送信 VNet 統合要件](https://learn.microsoft.com/azure/api-management/integrate-vnet-outbound)を参照してください。
