@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cosmos DB に保存した会話ターンの検索</title>
+<style>
+body { max-width: 52rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+input, button { font: inherit; padding: .45rem; }
+input { flex: 1; min-width: 12rem; }
+dt { font-weight: bold; }
+dd { margin: .2rem 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+li { margin: .5rem 0; }
+li button { text-align: left; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Cosmos DB に保存した会話ターンの検索</h1>
+  <p>入力や出力に含まれるキーワードで検索し、結果を選ぶとその時点までの会話を表示します。</p>
+  <form id="lookup">
+    <label for="query">キーワード</label>
+    <input id="query" required maxlength="200" autocomplete="off">
+    <button id="submit" type="submit">検索</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ol id="results"></ol>
+  <button id="more" type="button" hidden>次のページを検索</button>
+  <h2 id="history-heading" hidden>会話ターン</h2>
+  <p id="history-status" role="status"></p>
+  <dl id="history"></dl>
+</main>
+<script>
+const queryInput = document.querySelector('#query');
+const button = document.querySelector('#submit');
+const status = document.querySelector('#status');
+const results = document.querySelector('#results');
+const more = document.querySelector('#more');
+const heading = document.querySelector('#history-heading');
+const historyStatus = document.querySelector('#history-status');
+const historyList = document.querySelector('#history');
+const localKey = location.hash.slice(1);
+if (localKey) history.replaceState(null, '', location.pathname);
+
+let query = '', continuation = null, historyRequest = 0;
+
+async function request(path, payload) {
+    if (!localKey) throw new Error('起動した PowerShell に表示された URL を開いてください。');
+    const headers = {'X-Local-Memory': localKey};
+    if (payload) headers['Content-Type'] = 'application/json';
+    const reply = await fetch(path, {method: 'POST', headers, body: payload && JSON.stringify(payload)});
+    if (reply.status === 401) throw new Error('Memory.Access で Azure CLI にサインインしてください。');
+    if (reply.status === 403) throw new Error('起動時の URL とサインインしたアカウントを確認してください。');
+    if (reply.status === 404) throw new Error('保存済みの履歴が見つかりません。');
+    if (!reply.ok) throw new Error(`読み込めませんでした（HTTP ${reply.status}）。`);
+    return reply.json();
+}
+
+async function showHistory(id) {
+    const requestNumber = ++historyRequest;
+    heading.hidden = false;
+    historyList.replaceChildren();
+    historyStatus.textContent = '会話を読み込んでいます…';
+    try {
+        const data = await request(`/responses/${id}/history`);
+        if (requestNumber !== historyRequest) return;
+        if (data.responseId !== id || !Array.isArray(data.messages) || !data.messages.every(
+            message => ['user', 'assistant'].includes(message.role) && typeof message.content === 'string'
+        )) throw new Error('履歴を読み取れませんでした。');
+        for (const message of data.messages) {
+            const label = document.createElement('dt');
+            const text = document.createElement('dd');
+            label.textContent = message.role === 'user' ? '入力' : '出力';
+            text.textContent = message.content;
+            historyList.append(label, text);
+        }
+        historyStatus.textContent = data.messages.length ? '' : '表示できる入力・出力はありません。';
+    } catch (error) {
+        if (requestNumber === historyRequest) historyStatus.textContent = error.message;
+    }
+}
+
+async function search(append) {
+    if (button.disabled) return;
+    if (!append) {
+        query = queryInput.value.trim();
+        continuation = null;
+        results.replaceChildren();
+        historyRequest++;
+        heading.hidden = true;
+        historyList.replaceChildren();
+        historyStatus.textContent = '';
+        more.hidden = true;
+    }
+    if (!query) {
+        status.textContent = 'キーワードを入力してください。';
+        return;
+    }
+    button.disabled = more.disabled = true;
+    status.textContent = '検索しています…';
+    try {
+        const data = await request('/history/search', continuation ? {query, continuation} : {query});
+        if (!Array.isArray(data.items) || !data.items.every(item =>
+            /^saved_[0-9a-f]{32}$/.test(item.historyId) && typeof item.preview === 'string'
+        )) throw new Error('検索結果を読み取れませんでした。');
+        for (const item of data.items) {
+            const row = document.createElement('li');
+            const select = document.createElement('button');
+            select.type = 'button';
+            const when = new Date(item.savedAt * 1000).toLocaleString('ja-JP');
+            select.textContent = `${when}（入出力 ${item.messageCount} 件）— ${item.preview}`;
+            select.addEventListener('click', () => showHistory(item.historyId));
+            row.append(select);
+            results.append(row);
+        }
+        continuation = data.continuation;
+        status.textContent = results.children.length
+            ? `${results.children.length} 件を表示しています。`
+            : continuation ? 'このページに一致はありません。次のページも検索できます。' : '一致する会話はありません。';
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = more.disabled = false;
+        more.hidden = !continuation;
+    }
+}
+document.querySelector('#lookup').addEventListener('submit', event => {
+    event.preventDefault();
+    search(false);
+});
+more.addEventListener('click', () => search(true));
+</script>
+</html>

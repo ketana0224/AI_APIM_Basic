@@ -1,0 +1,21 @@
+ApiManagementGatewayLogs
+| where TimeGenerated >= ago(7d)
+| where _ResourceId =~ '__APIM_RESOURCE_ID__' and ApiId == 'secure-responses'
+| mv-expand Trace = TraceRecords
+| where tostring(Trace.source) == 'secure-ai-usage'
+| extend Usage = parse_json(tostring(Trace.message))
+| where tostring(Usage.schema) == 'secure-ai-usage-v1'
+| extend RequestId = tostring(Usage.requestId),
+         TenantId = tostring(Usage.tenantId), UserId = tostring(Usage.userId),
+         AppId = tostring(Usage.appId), Model = tostring(Usage.model),
+         Input = tolong(Usage.inputTokens), Output = tolong(Usage.outputTokens)
+| where isnotempty(RequestId)
+| summarize arg_max(TimeGenerated, TenantId, UserId, AppId, Model, Input, Output) by _ResourceId, RequestId
+| extend HasTokenCounts = isnotnull(Input) and isnotnull(Output) and Input >= 0 and Output >= 0
+| summarize Requests = count(), RequestsMissingTokenCounts = countif(not(HasTokenCounts)),
+            InputTokens = sumif(Input, HasTokenCounts), OutputTokens = sumif(Output, HasTokenCounts)
+            by TenantId, UserId, AppId, Model
+| extend TotalTokens = iff(Requests > RequestsMissingTokenCounts, InputTokens + OutputTokens, long(null)),
+         InputTokens = iff(Requests > RequestsMissingTokenCounts, InputTokens, long(null)),
+         OutputTokens = iff(Requests > RequestsMissingTokenCounts, OutputTokens, long(null))
+| order by TotalTokens desc nulls last, Requests desc

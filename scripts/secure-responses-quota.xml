@@ -1,0 +1,30 @@
+<quota-policies>
+  <llm-token-limit id="secure-employee-quota"
+      counter-key='@("secure-responses:employee:" + ((Jwt)context.Variables["secure-memory-jwt"]).Claims.GetValueOrDefault("tid", "") + ":" + ((Jwt)context.Variables["secure-memory-jwt"]).Claims.GetValueOrDefault("oid", ""))'
+      token-quota="100000" token-quota-period="Monthly" estimate-prompt-tokens="false" />
+  <send-request mode="new" response-variable-name="secure-graph-user" timeout="5" ignore-error="true">
+    <set-url>@("https://graph.microsoft.com/v1.0/users/" + Uri.EscapeDataString(((Jwt)context.Variables["secure-memory-jwt"]).Claims.GetValueOrDefault("oid", "")) + "?$select=department")</set-url>
+    <set-method>GET</set-method>
+    <authentication-managed-identity resource="https://graph.microsoft.com" ignore-error="true" />
+  </send-request>
+  <choose>
+    <when condition='@(context.Variables.GetValueOrDefault&lt;IResponse&gt;("secure-graph-user")?.StatusCode != 200)'>
+      <trace source="secure-ai-quota" severity="error">
+        <message>@("Department lookup failed; Graph status: " + (context.Variables.GetValueOrDefault&lt;IResponse&gt;("secure-graph-user")?.StatusCode.ToString() ?? "no response"))</message>
+      </trace>
+      <return-response>
+        <set-status code="503" reason="Department lookup unavailable" />
+        <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
+        <set-body>{"error":{"code":"department_lookup_unavailable","message":"Department lookup is temporarily unavailable."}}</set-body>
+      </return-response>
+    </when>
+  </choose>
+  <set-variable name="secure-quota-department" value='@(((string)((IResponse)context.Variables["secure-graph-user"]).Body.As&lt;JObject&gt;()["department"] ?? "").Trim().ToUpperInvariant())' />
+  <choose>
+    <when condition='@(!string.IsNullOrEmpty((string)context.Variables["secure-quota-department"]))'>
+      <llm-token-limit id="secure-department-quota"
+          counter-key='@("secure-responses:department:" + ((Jwt)context.Variables["secure-memory-jwt"]).Claims.GetValueOrDefault("tid", "") + ":" + (string)context.Variables["secure-quota-department"])'
+          token-quota="100" token-quota-period="Monthly" estimate-prompt-tokens="false" />
+    </when>
+  </choose>
+</quota-policies>

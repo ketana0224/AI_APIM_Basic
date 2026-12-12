@@ -1,0 +1,5 @@
+azure-functions>=1.21,<2
+azure-cosmos>=4.9,<5
+azure-identity>=1.19,<2
+azure-keyvault-keys>=4.10,<5
+cryptography>=44
