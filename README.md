@@ -132,7 +132,9 @@ Cosmos DB に監査ログも同期保存する追加検証を行う場合に限�
 
 モデルと同じリージョンに Standard Key Vault `kv-aoai-<suffix>` と RSA-2048 鍵 `openai-cmk` を作成します。Vault は RBAC、論理削除、90 日の保持、消去保護を有効にし、公開アクセスを無効、ネットワークの既定動作を拒否として、信頼済み Microsoft サービスだけに例外を設けます。[信頼済みサービスの例外は公開アクセス無効でも有効](https://learn.microsoft.com/azure/key-vault/general/network-security#key-vault-firewall-enabled-trusted-services-only)です。Foundry のシステム割り当て ID に専用 Vault の `Key Vault Crypto Service Encryption User` を付与します。実行者には Vault・鍵の ARM 作成、ロール割り当て、Foundry の更新権限が必要です。既存の別 CMK は上書きしません。
 
-**Responses API の `store=true` でサービス管理ストレージに保存される対象データは、Foundry 側の CMK で保護されます。** Functions の本文暗号化と自社 Cosmos DB の暗号化設定とは別です。既存の Functions 用 Vault と APIM の `store=false` は変更しません。CMK は保存時の暗号化であり、推論時の復号や Microsoft によるアクセスを技術的に不可能にするものではありません。鍵の更新時は Foundry 側の鍵バージョンも明示的に更新し、利用中の鍵・Vault・権限を削除しないでください。[公式の CMK 適用範囲](https://learn.microsoft.com/azure/foundry/concepts/customer-managed-keys#responses-api-service-managed-storage)を参照してください。
+**Responses API の `store=true` でサービス管理ストレージに保存される対象データは、Foundry 側の CMK で保護されます。** Functions の本文暗号化と自社 Cosmos DB の暗号化設定とは別です。既存の Functions 用 Vault は変更しません。CMK は保存時の暗号化であり、推論時の復号や Microsoft によるアクセスを技術的に不可能にするものではありません。鍵の更新時は Foundry 側の鍵バージョンも明示的に更新し、利用中の鍵・Vault・権限を削除しないでください。[公式の CMK 適用範囲](https://learn.microsoft.com/azure/foundry/concepts/customer-managed-keys#responses-api-service-managed-storage)を参照してください。
+
+`/secure-openai/v1/responses` は `store` を省略すると `true` とし、Azure OpenAI と共通ストアの Cosmos DB の両方に履歴を保存します。明示的な `store=false` は OpenAI 側にも転送し、どちらにも会話履歴を保存しません。ユーザー別の履歴取得・検索・会話継続は従来どおり Functions／Cosmos DB で行います。OpenAI 側の保持・削除は共通ストアとは独立しており、Cosmos DB の保存失敗時でも OpenAI 側に履歴が残る場合があります。監査用の `/openai/v1/responses` は今回の変更対象外です。
 
 ### 4. 推論と利用ログを確認する
 
@@ -140,7 +142,7 @@ Cosmos DB に監査ログも同期保存する追加検証を行う場合に限�
 $gateway = az apim show -g $rg -n $apim --query gatewayUrl -o tsv
 $scope = "api://$applicationId/Memory.Access"
 $token = az account get-access-token --scope $scope --query accessToken -o tsv
-$body = @{ model = $model; input = 'Reply only with OK.'; store = $false } | ConvertTo-Json
+$body = @{ model = $model; input = 'Reply only with OK.'; store = $true } | ConvertTo-Json
 try {
     Invoke-RestMethod -Uri "$gateway/secure-openai/v1/responses" -Method Post -Authentication Bearer `
         -Token (ConvertTo-SecureString $token -AsPlainText -Force) -ContentType 'application/json' -Body $body |

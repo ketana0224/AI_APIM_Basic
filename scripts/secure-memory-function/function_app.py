@@ -225,7 +225,7 @@ def prepare_responses(req: func.HttpRequest) -> func.HttpResponse:
         messages = history + messages
     if len(messages) >= MAX_TURNS * 2 or len(json_bytes(messages)) > MAX_TRANSCRIPT:
         raise RequestError(413, "transcript_too_large")
-    backend = {"model": body["model"], "input": messages, "store": False, "stream": False}
+    backend = {"model": body["model"], "input": messages, "store": store, "stream": False}
     if instructions is not None:
         backend["instructions"] = instructions
     return response({

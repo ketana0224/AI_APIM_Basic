@@ -95,7 +95,7 @@ class SecureMemoryTests(unittest.TestCase):
                 if expected == 400:
                     load.assert_not_called()
 
-    def test_prepare_loads_history_and_disables_upstream_storage(self):
+    def test_prepare_loads_history_and_enables_upstream_storage_by_default(self):
         previous = "resp_prior"
         req = func.HttpRequest(method="POST", url="/api/responses", body=memory.json_bytes({
             "model": "pilot", "input": "続けて", "previous_response_id": previous,
@@ -109,9 +109,25 @@ class SecureMemoryTests(unittest.TestCase):
             reply = json.loads(memory.prepare_responses(req).get_body())
         new_messages = [*original, {"role": "user", "content": "続けて"}]
         load.assert_called_once_with(f"responses:{OWNER}", APP, memory.response_document_id(previous))
-        self.assertEqual(reply["backend"], {"model": "pilot", "input": new_messages, "store": False, "stream": False})
+        self.assertEqual(reply["backend"], {"model": "pilot", "input": new_messages, "store": True, "stream": False})
         self.assertIs(reply["store"], True)
         self.assertEqual(reply["previous_response_id"], previous)
+
+    def test_prepare_honors_explicit_storage_choice_for_both_stores(self):
+        for store in (True, False):
+            with (
+                self.subTest(store=store),
+                patch.dict(memory.os.environ, MEMORY_MODEL="pilot"),
+                patch.object(memory, "auth_context", return_value=(OWNER, APP)),
+                patch.object(memory, "container") as storage,
+            ):
+                req = func.HttpRequest(method="POST", url="/api/responses", body=memory.json_bytes({
+                    "model": "pilot", "input": "test", "store": store,
+                }))
+                reply = json.loads(memory.prepare_responses(req).get_body())
+                self.assertIs(reply["backend"]["store"], store)
+                self.assertIs(reply["store"], store)
+                storage.assert_not_called()
 
     def test_commit_saves_encrypted_history_under_the_model_response_id(self):
         new_messages = [{"role": "user", "content": "続けて"}]
@@ -145,7 +161,9 @@ class SecureMemoryTests(unittest.TestCase):
             patch.object(memory, "container") as storage,
         ):
             reply = memory.prepare_responses(req)
-        self.assertIs(json.loads(reply.get_body())["store"], False)
+        result = json.loads(reply.get_body())
+        self.assertIs(result["store"], False)
+        self.assertIs(result["backend"]["store"], False)
         storage.assert_not_called()
 
     def test_encrypted_document_cannot_be_read_in_another_partition_or_app(self):

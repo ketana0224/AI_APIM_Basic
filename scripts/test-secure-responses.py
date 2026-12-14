@@ -37,11 +37,13 @@ def main() -> None:
         model=options.model, input=f"確認用の合言葉は {secret} です。了解とだけ答えてください。"
     )
     assert first.id.startswith("resp_") and first.usage is not None
+    assert first.store is True
     for question in ("さっきの合言葉をそのまま教えて。", "合言葉をもう一度、そのまま書いて。"):
         reply = client.responses.create(
-            model=options.model, input=question, previous_response_id=first.id
+            model=options.model, input=question, previous_response_id=first.id, store=True
         )
         assert reply.id != first.id and reply.previous_response_id == first.id
+        assert reply.store is True
         assert secret in reply.output_text, "Saved context was not reused."
 
     trace_id = uuid4().hex
@@ -61,13 +63,14 @@ def main() -> None:
     assert traced("こんにちは", uuid4().hex).previous_response_id is None
 
     unstored = client.responses.create(model=options.model, input="こんにちは", store=False)
+    assert unstored.store is False
     try:
         client.responses.create(model=options.model, input="続けて", previous_response_id=unstored.id)
     except NotFoundError as error:
         assert error.code == "previous_response_not_found"
     else:
         raise AssertionError("An unstored response was available as saved history.")
-    print("Secure Responses passed: standard SDK, branching history, traceparent-linked three turns, and store=false.")
+    print("Secure Responses passed: standard SDK, branching history, traceparent-linked three turns, and store=true/false.")
 
 
 if __name__ == "__main__":
