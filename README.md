@@ -15,7 +15,7 @@ Azure API Management と Azure OpenAI Responses API を使った共通 AI API �
 | Microsoft Entra ID / Microsoft Graph | 単一テナントの API アプリ登録 1 件、検証ユーザー、`Memory.Access` スコープ、APIM への `User.Read.All` 権限。 |
 | Azure Functions | **Flex Consumption の従量実行、Always Ready なし**で 1 アプリ。入力の検証、会話履歴の取得・暗号化保存を担当。 |
 | Azure Cosmos DB | **NoSQL Serverless、単一リージョン**。会話履歴などを保存し、コンテナーの TTL は 30 日。 |
-| Azure Key Vault / Storage | ソフトウェア保護の RSA 鍵を置く Key Vault 1 個と、Functions 用 **Standard LRS StorageV2** 1 個。 |
+| Azure Key Vault / Storage | ソフトウェア保護の RSA 鍵を置く Key Vault **2 個**（Functions 用と Azure OpenAI CMK 用）と、Functions 用 **Standard LRS StorageV2** 1 個。 |
 | ネットワーク | VNet 1 個、サブネット 3 個、APIM 用 NSG。**Private Endpoint 4 個**（Cosmos DB・Key Vault・Blob・Functions）と **Private DNS ゾーン 4 個**。Functions の SCM 用 DNS レコードは同じゾーンを使用。 |
 | 監視 | **Log Analytics 従量課金、保持 30 日**と利用量表示用 Workbook 1 個。 |
 
@@ -44,8 +44,9 @@ Azure API Management と Azure OpenAI Responses API を使った共通 AI API �
 
 - デプロイに使う SCM 到達用の端末・ランナー、VPN / ExpressRoute / Bastion / VM、モデル側の追加 Private Endpoint、リージョン間転送、サポート契約、税は含めません。必要な場合は別途加算します。
 - 監査 API の本文ログ、大量の会話履歴・検索、Functions の無料枠超過や Always Ready の有効化で従量費が増えます。この金額は上限保証ではありません。
+- Azure OpenAI 側の CMK は 2026-12-14 に追加しました。上記の 2026-12-12 時点の概算には、この追加に伴う Key Vault 操作やサービス管理リソースの費用を含めていないため、実際の構成・利用量で再見積もりしてください。
 - **APIM Developer は開発・検証向けで SLA がありません。本番の最小構成・費用とは別です。** 本番候補の Standard v2、入口の非公開化、可用性対策などは[設計書](report/20261209-1519-azure-ai-gateway-architecture.md)に従い再見積もりします。
-- 利用を止めるだけでは固定費はなくなりません。検証終了後は、保存データと Key Vault の保護設定を確認し、不要なパイロット用リソースを削除してください。共用の既存 Foundry は削除対象に含めません。
+- 利用を止めるだけでは固定費はなくなりません。検証終了後は、保存データと Key Vault の保護設定を確認し、不要なパイロット用リソースを削除してください。共用の既存 Foundry と、その CMK に利用中の Vault・鍵・権限は削除対象に含めません。
 
 料金の確認先：[Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices)、[APIM](https://azure.microsoft.com/en-us/pricing/details/api-management/)、[Private Link](https://azure.microsoft.com/en-us/pricing/details/private-link/)、[DNS](https://azure.microsoft.com/en-us/pricing/details/dns/)、[Functions](https://azure.microsoft.com/en-us/pricing/details/functions/)、[Cosmos DB](https://azure.microsoft.com/en-us/pricing/details/cosmos-db/serverless/)、[Azure Monitor](https://azure.microsoft.com/en-us/pricing/details/monitor/)、[Azure OpenAI](https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/)。実際のリージョン・契約・通貨を指定して [Azure 料金計算ツール](https://azure.microsoft.com/en-us/pricing/calculator/)で確定してください。
 
@@ -120,6 +121,18 @@ $applicationId = '<手順1のアプリケーション（クライアント）ID>
 Graph の権限を付与する管理者と API を使う検証ユーザーが異なる場合は、権限の付与後、`deploy-secure-memory.ps1` は検証ユーザーでサインインして実行します。そのユーザーにもスクリプトが行う Azure リソース作成・権限割り当てが許可されている必要があります。ZIP 配置段階で失敗し、それ以前のリソース構成が完了している場合は、接続を確認して `deploy-secure-memory.ps1` に `-Resume` を付けて再実行できます。
 
 Cosmos DB に監査ログも同期保存する追加検証を行う場合に限り、[configure-cosmos-audit-pilot.ps1](scripts/configure-cosmos-audit-pilot.ps1) を `-ExpectedDeployment $model` 付きで実行します。これは監査 API のポリシーを書き換える別検証で、通常の構築では実行しません。
+
+### Azure OpenAI 側の CMK を設定する
+
+[configure-openai-cmk.ps1](scripts/configure-openai-cmk.ps1) は、設定済みの既存 Foundry リソースに CMK を適用します。**共用リソース全体への変更**であり、専用 Key Vault と鍵の追加料金が発生するため、対象を確認して実行してください。
+
+```powershell
+.\scripts\configure-openai-cmk.ps1 -ExpectedAccountName '<FOUNDRY_AZURE_ACCOUNT と同じリソース名>'
+```
+
+モデルと同じリージョンに Standard Key Vault `kv-aoai-<suffix>` と RSA-2048 鍵 `openai-cmk` を作成します。Vault は RBAC、論理削除、90 日の保持、消去保護を有効にし、公開アクセスを無効、ネットワークの既定動作を拒否として、信頼済み Microsoft サービスだけに例外を設けます。[信頼済みサービスの例外は公開アクセス無効でも有効](https://learn.microsoft.com/azure/key-vault/general/network-security#key-vault-firewall-enabled-trusted-services-only)です。Foundry のシステム割り当て ID に専用 Vault の `Key Vault Crypto Service Encryption User` を付与します。実行者には Vault・鍵の ARM 作成、ロール割り当て、Foundry の更新権限が必要です。既存の別 CMK は上書きしません。
+
+**Responses API の `store=true` でサービス管理ストレージに保存される対象データは、Foundry 側の CMK で保護されます。** Functions の本文暗号化と自社 Cosmos DB の暗号化設定とは別です。既存の Functions 用 Vault と APIM の `store=false` は変更しません。CMK は保存時の暗号化であり、推論時の復号や Microsoft によるアクセスを技術的に不可能にするものではありません。鍵の更新時は Foundry 側の鍵バージョンも明示的に更新し、利用中の鍵・Vault・権限を削除しないでください。[公式の CMK 適用範囲](https://learn.microsoft.com/azure/foundry/concepts/customer-managed-keys#responses-api-service-managed-storage)を参照してください。
 
 ### 4. 推論と利用ログを確認する
 

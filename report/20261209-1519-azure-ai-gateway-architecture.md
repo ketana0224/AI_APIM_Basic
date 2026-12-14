@@ -9,7 +9,7 @@
 
 - **共通 APIM を入口にする案**です。モデルを部署間で共用できるかは現行運用を確認して判断します。部署・アプリ別の従量課金については、求められる請求の形を確認し、共用構成では実績に応じた社内配賦を候補にします。
 - **初期の公開範囲**は、入力だけで完結するテキスト推論です。Responses API は `store=false` を前提とします。既存 SDK を使う場合は、許可する操作と入力項目を明文化します。
-- **CMK の適用は決定済み**です。適用範囲は Responses API がサービス管理ストレージに保存する対象データの保存時暗号化です。**Microsoft 側からの閲覧不可という要件に関し、ZDR（Zero Data Retention）は現在別途検討中**です。
+- **Azure OpenAI 側の CMK は 2026-12-14 に適用・検証済み**です。既存 Foundry `aif-foundryobs-jyenh` に、専用 Vault `kv-aoai-bc3735c06ac9` の鍵 `openai-cmk` を設定し、`Microsoft.KeyVault` と `Succeeded` を確認しました。合成データで Responses API の `store=true` による保存・取得・削除と、`store=false` による推論成功・取得不可（404）を確認し、検証データは削除済みです。既存の 11 デプロイはすべて `Succeeded` のままです。適用範囲はサービス管理ストレージに保存する対象データの保存時暗号化であり、既存 APIM の `store=false` は維持します。**Microsoft 側からの閲覧不可という要件に関し、ZDR（Zero Data Retention）は現在別途検討中**です。
 
 ## 論理構成
 
@@ -23,10 +23,11 @@ flowchart LR
     Entra["Microsoft Entra ID"]
     APIM["Azure API Management<br/>認証・個人／部署別上限・推論の転送"]
     Graph["Microsoft Graph<br/>Entra ID の部署属性"]
-    Model["Azure OpenAI<br/>Responses API"]
+    Model["Azure OpenAI<br/>Responses API・CMK 適用済み"]
     Functions["非公開の Azure Functions<br/>会話履歴の取得・暗号化保存"]
     ConversationStore["Azure Cosmos DB<br/>暗号化した会話履歴"]
-    KV["Azure Key Vault<br/>会話のデータ暗号化鍵を保護"]
+    KV["Azure Key Vault（Functions 用）<br/>会話のデータ暗号化鍵を保護"]
+    OpenAIKV["Azure Key Vault（OpenAI CMK 専用）<br/>openai-cmk・公開アクセス無効"]
     Logs["Log Analytics<br/>本文を含まない利用ログ"]
     Workbook["Azure Monitor Workbooks<br/>利用者・アプリ・モデル別の集計"]
 
@@ -39,9 +40,12 @@ flowchart LR
     APIM -->|4. 推論成功後に commit を呼び出す・会話保存が有効な場合のみ| Functions
     Functions -->|履歴を読み書き| ConversationStore
     Functions -->|鍵のラップ・アンラップ| KV
+    Model -.->|CMK の鍵アクセス・マネージド ID| OpenAIKV
     APIM -->|利用者・モデル・トークン数を記録| Logs
     Logs -->|KQL で集計| Workbook
 ```
+
+点線は CMK の鍵アクセスを表し、会話データの保存経路ではありません。OpenAI 用と Functions 用の Key Vault は別リソースです。OpenAI 側の CMK は `store=true` でサービス管理ストレージに保存する対象データを保護しますが、この図の推論経路は引き続き `store=false` のため、OpenAI 側の会話履歴保存は利用しません。
 
 1. **推論前**：APIM が Entra ID トークンを検証して個人枠を確認し、マネージド ID で Microsoft Graph から `department` を取得して部署枠を確認します。いずれかの枠を使い切っていれば `403` を返し、推論しません。部署が未登録の場合は個人枠だけを適用します。
 2. **推論**：APIM が Functions の `prepare` を呼び、入力の検証と必要な履歴の復元を行います。APIM はその入力を使い、Azure OpenAI をマネージド ID で直接呼び出します。Azure OpenAI への転送では `store=false` に固定します。
@@ -57,7 +61,7 @@ flowchart LR
 | APIM → Azure OpenAI | APIM の送信 VNet 統合からモデル側の Private Endpoint に接続し、Private DNS を構成します。通常の推論権限は APIM のマネージド ID に限定します。モデル側の公開ネットワークアクセスとローカル認証を無効にします。APIM は承認済みの論理名だけを実際のデプロイに対応付けます。 |
 | 部署の取得元をユーザー管理テーブルに変更 | 未実装の代替案です。既存の Functions `prepare` 内で `tid` と `oid` をキーにテーブルを読み、`departmentId` を返します。APIM は `prepare` の直後、Azure OpenAI に転送する前に部署枠を確認します。Graph による部署照会を置き換えるため、Functions の呼び出しは増えません。本人確認には引き続き Entra ID を使用します。 |
 | 部署・アプリ別の社内配賦 | 未実装です。社内配賦を選ぶ場合は、部署別の利用実績を集計できるようにしたうえで、Cost Management Exports から Azure Storage に出力した課金明細と照合します。 |
-| Azure OpenAI の CMK | Responses API のサービス管理ストレージに対する CMK は、パイロットで Functions が会話の暗号化に使う鍵とは別です。 |
+| Azure OpenAI の CMK | Responses API の `store=true` でサービス管理ストレージに保存される対象データには、Foundry リソース側に設定する CMK が適用されます。[configure-openai-cmk.ps1](../scripts/configure-openai-cmk.ps1) で専用 Vault `kv-aoai-<suffix>` と鍵 `openai-cmk` を作成して設定・確認します。Functions が会話本文の暗号化に使う鍵と、自社 Cosmos DB の暗号化設定とは別です。既存の `store=false` の転送は維持します。 |
 
 ## 機能要件
 
